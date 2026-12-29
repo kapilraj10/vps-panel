@@ -65,7 +65,7 @@ const ADMIN_NAV = [
     ['pm2', 'PM2 Manager', 'cpu'],
     ['docker', 'Docker Manager', 'storage'],
     ['container-tools', 'Container tools', 'cpu'],
-    ['console', 'SSH console / host terminal', 'terminal'],
+    ['console', 'Main server terminal', 'terminal'],
     ['terminal', 'Container terminal', 'terminal'],
     ['netdiag', 'Network diagnostics', 'network'],
   ]],
@@ -208,6 +208,7 @@ function Shell() {
       out.push({ label: n, icon: 'server', group: 'Server', keywords: cts[n]?.ip, run: () => go(`servers/${n}`) });
       if (cts[n]?.status === 'Running') out.push({ label: `Terminal: ${n}`, icon: 'terminal', group: 'Action', run: () => go(`terminal/${n}`) });
     }
+    if (me.role === 'super_admin') out.push({ label: 'Terminal: main server', icon: 'terminal', group: 'Action', run: () => go('console?node=main') });
     if (me.isAdmin) out.push({ label: 'Create server', icon: 'plus', group: 'Action', run: () => go('servers?new') });
     out.push({ label: 'Toggle theme', icon: 'sun', group: 'Action', run: () => setThemePref(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') });
     out.push({ label: 'Log out', icon: 'logout', group: 'Action', run: logout });

@@ -92,7 +92,7 @@ export default function TerminalPage({ name }) {
       {target && cts[target].status !== 'Running' && <Note tone="warn">{target} is {cts[target].status.toLowerCase()}. <a href={href(`servers/${target}`)}>Start it</a> to open a terminal.</Note>}
       {target && cts[target].status === 'Running' && <Term key={target} name={target} />}
       {!target && mine.length > 0 && <Card><Empty icon="terminal" title="Pick a server">Choose a running server above.</Empty></Card>}
-      {me.isAdmin && <p className="muted small">Admins get a shell in any server. This never opens a shell on the master host.</p>}
+      {me.isAdmin && <p className="muted small">These are shells inside containers.{me.role === 'super_admin' && <> For the machine itself, open the <a href={href('console?node=main')}>main server terminal</a>.</>}</p>}
     </>
   );
 }

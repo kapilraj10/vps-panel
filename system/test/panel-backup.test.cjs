@@ -174,6 +174,17 @@ test('database images are recognised', () => {
   for (const [image, kind] of Object.entries(cases)) assert.equal(h.dbKind(image), kind, image);
 });
 
+test('a container that only uses a database image for its client tools is not a database', () => {
+  assert.equal(h.runsDbServer('postgres', 'bash\nsleep\n@@end\n'), false);
+  assert.equal(h.runsDbServer('postgres', 'postgres\npostgres\ncat\n@@end\n'), true);
+  assert.equal(h.runsDbServer('mysql', 'tini\nmariadbd\n@@end\n'), true);
+  assert.equal(h.runsDbServer('redis', 'bash\n@@end\n'), false);
+  // unclear or cut-off answers never skip a database
+  assert.equal(h.runsDbServer('mongo', ''), true);
+  assert.equal(h.runsDbServer('mongo', '@@end\n'), true);
+  assert.equal(h.runsDbServer('mongo', 'bash\n'), true);
+});
+
 test('rsync arguments are an array with the expected safety flags', () => {
   const a = h.rsyncArgs(h.DEFAULTS, { linkDest: '/mnt/backup/host/20261007-023000' });
   for (const flag of ['-aAXH', '--one-file-system', '--relative', '--delete', '--numeric-ids']) assert.ok(a.includes(flag), flag);
@@ -219,6 +230,13 @@ test('commands other than dry run require root', { skip: process.getuid() === 0 
   const r = run('get-config');
   assert.equal(r.status, 1);
   assert.match(r.stderr, /must run as root/);
+});
+
+test('a database whose image tag moved (docker ps shows an image ID) is still found', () => {
+  const raw = JSON.stringify({ ID: 'd'.repeat(64), Image: 'b0f9560a2de0', Names: 'portal-db-1' });
+  assert.deepEqual(h.parseDockerPs(raw), []);
+  assert.deepEqual(h.parseDockerPs(raw, () => 'postgres:17-alpine\n').map((d) => [d.name, d.kind]), [['portal-db-1', 'postgres']]);
+  assert.deepEqual(h.parseDockerPs(raw, () => { throw new Error('gone'); }), []);
 });
 
 test('databases inside LXD servers are found and named after the server', () => {

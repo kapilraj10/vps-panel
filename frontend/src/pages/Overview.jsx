@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api, bytes, pct, uptime, ago, MAX_POINTS } from '../lib.jsx';
 import { useLive } from '../live.js';
 import {
-  PageHeader, Card, Stat, Bar, Badge, ServerStatus, TimeChart, Empty, SkeletonRows, ErrorNote, Icon, href, useApi,
+  PageHeader, Card, Stat, Bar, Badge, ServerStatus, TimeChart, Empty, SkeletonRows, ErrorNote, Note, Icon, href, useApi,
 } from '../ui.jsx';
 import { fmtMoney } from './Billing.jsx';
 
@@ -58,7 +58,7 @@ export function ServerRow({ c, job }) {
 }
 
 function AdminOverview() {
-  const { socket, cts, jobs, alerts } = useLive();
+  const { me, socket, cts, jobs, alerts } = useLive();
   const ov = useApi('/api/overview', { interval: 15000 });
   const alloc = useApi('/api/allocation', { interval: 60000 });
   const [hist, setHist] = useState([]);
@@ -79,12 +79,19 @@ function AdminOverview() {
   const d = ov.data;
   const backup = d?.backup;
   const bstat = backup?.lastJob?.status;
+  const goodAge = backup?.lastGoodAt ? Date.now() - backup.lastGoodAt : null;
 
   return (
     <>
       <PageHeader title="Overview" sub={info ? `${info.hostname} · ${info.distro} · ${info.cpu}` : 'Master server'}
-        actions={<a className="btn btn--primary" href={href('servers?new')}><Icon name="plus" size={16} /> Create server</a>} />
+        actions={<>{me.role === 'super_admin' && <a className="btn" href={href('console?node=main')}><Icon name="terminal" size={16} /> Server terminal</a>}
+          <a className="btn btn--primary" href={href('servers?new')}><Icon name="plus" size={16} /> Create server</a></>} />
       {d?.lxdError && <ErrorNote error={`LXD is not reachable: ${d.lxdError}`} />}
+
+      {backup?.lastJob && bstat !== 'running' && (goodAge === null || goodAge > 26 * 3600_000) && (
+        <Note tone="bad">{goodAge === null ? 'There is no good backup yet.' : `The last good backup is from ${ago(backup.lastGoodAt)}.`}{backup.lastJob.error ? ` Latest error: ${backup.lastJob.error}` : ''}
+          <a className="btn btn--small" href={href('backups')}>Open backups</a></Note>
+      )}
 
       <div className="kpis">
         <Stat label="CPU" icon="cpu" value={last ? `${last.cpu}%` : null} sub={info ? `${info.cores} cores · load ${last?.load1 ?? '–'}` : ''}><Bar value={last?.cpu} /></Stat>

@@ -125,3 +125,17 @@ apps, warm standby with automatic failover.
 | Automatic subdomain `<app>-<user>.<suffix>` after an app's first good deploy (Settings → Automatic app domain); removed with the app; tunnel routes go before matching wildcards like `*.gyannportal.com` | ✅ tested (live route needs CF_API_TOKEN / CF_ACCOUNT_ID / CF_TUNNEL_ID in .env, else shown as a manual route) |
 | Rename to **Sampanna Cloud** (all text the user sees; internal ids like `kapil.cloud.*` labels unchanged so existing servers keep working) | ✅ |
 | Public landing page at `/` (live prices from active plans) + self sign-up at `/register` (rate limit, honeypot, unique email; Settings: on/off, admin approval, welcome credit) | ✅ tested |
+
+---
+
+## 2026-12-29: status
+
+| Item | Status |
+|---|---|
+| Backups failed since 2026-12-13: a container using the postgres image only for `pg_dump` was taken for a database | ✅ fixed: checked for a running server; one failing dump is a warning, not a failed backup |
+| Databases whose image tag moved (`docker ps` shows an ID) were never dumped (gyannportal) | ✅ fixed |
+| Redis 8 dumps failed writing to a pipe | ✅ fixed |
+| Databases on the LXD bridge address stayed down after a reboot | ✅ panel starts them again (every minute, only for that error) |
+| Own .com domains by nameservers, live automatically (docs/CUSTOM_DOMAINS.md) | ✅ tested with a fake Cloudflare; real account ⬜ needs the API token |
+| Main server terminal: dashboard button, one-click repair of the panel key | ✅ |
+| Dashboard warning when the last good backup is older than 26 hours | ✅ |

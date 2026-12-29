@@ -13,14 +13,17 @@ const resolver = new dnsp.Resolver({ timeout: 5000, tries: 2 });
 if (process.env.DNS_SERVER) resolver.setServers([process.env.DNS_SERVER]);
 import { customerServers } from './myservers.js';
 import { db, audit, settings } from './db.js';
-import { clientIp, isAdmin, ownsContainer, requireAdmin } from './auth.js';
-import { cfConfigured, addRoute, removeRoute, tunnelRules, tunnelTarget } from './cloudflare.js';
+import { clientIp, isAdmin, ownsContainer, requireAdmin, requireSuperAdmin } from './auth.js';
+import { cfConfigured, cfInfo, connect as cfConnect, disconnect as cfDisconnect, addRoute, removeRoute, tunnelRules, tunnelTarget, getZone, deleteZone, askActivation } from './cloudflare.js';
+import { zonesDb, zoneForCustomer } from './zones.js';
 import { wrap, bad, forbidden, notFound, conflict, int } from './http.js';
 import { forwardingEnabled, ensureForward, forwardStatus, localTarget } from './portforward.js';
 
 const HOST_RE = /^(?=.{4,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
 const RESERVED = ['panel', 'cloud', 'ssh', 'admin', 'api', 'mail', 'www', 'auth', 'login'];
 const SSL_EVERY_MS = 6 * 3600_000;
+const ZONE_EVERY_MS = Number(process.env.ZONE_CHECK_MS) || 2 * 60_000;
+const NEW_CERT_MS = 24 * 3600_000; // a new domain's certificate is re-checked often for this long
 
 export function checkCertificate(hostname) {
   return new Promise((resolve) => {
@@ -60,6 +63,7 @@ export function createDomains({ containers, monitoring }) {
   const vpsOf = (d) => (/^vps-\d+$/.test(d.container) ? customerServers.get(Number(d.container.slice(4))) : null);
   function instructions(d) {
     const out = [];
+    if (d.zone_ref) return out; // connected by nameservers: the panel writes the records itself
     if (d.verify_token && !d.verified_at) out.push({ type: 'TXT', name: `_sampanna-verify.${d.hostname}`, value: `sampanna-verify=${d.verify_token}`, why: 'Proves you control the domain' });
     const vps = vpsOf(d);
     if (vps) {
@@ -78,6 +82,11 @@ export function createDomains({ containers, monitoring }) {
       custom: isCustom(d.hostname), verified: !d.verify_token || !!d.verified_at, verifiedAt: d.verified_at || null,
       onVps: !!vpsOf(d), dns: instructions(d),
     };
+    const z = zonesDb.get(d.zone_ref);
+    if (z) {
+      out.verified = z.status === 'active';
+      out.zone = { name: z.name, nameServers: JSON.parse(z.name_servers), status: z.status, imported: z.imported, error: z.error, checkedAt: z.checked_at };
+    }
     if (admin) out.target = targetFor(d);
     return out;
   };
@@ -99,6 +108,8 @@ export function createDomains({ containers, monitoring }) {
   }
 
   async function sync(d) {
+    const zone = zonesDb.get(d.zone_ref);
+    if (zone && zone.status !== 'active') throw conflict(`${zone.name} does not use our nameservers yet`);
     const app = forwardingEnabled() ? lxdAppOf(d) : null;
     if (app) {
       // The route relies on the proxy device: make sure it is there before pointing the hostname at localhost
@@ -112,7 +123,7 @@ export function createDomains({ containers, monitoring }) {
       domainsDb.set(d.id, { status: 'manual', error: null });
       return { manual: true, target };
     }
-    const dnsId = await addRoute(d.hostname.toLowerCase(), target, { managed: !!d.route_synced });
+    const dnsId = await addRoute(d.hostname.toLowerCase(), target, { managed: !!d.route_synced, replaceDns: !!d.zone_ref });
     domainsDb.set(d.id, { status: 'active', route_synced: 1, dns_record_id: dnsId, error: null });
     return { manual: false, target };
   }
@@ -128,6 +139,76 @@ export function createDomains({ containers, monitoring }) {
     return r;
   }
 
+  // ---------- domains connected by nameservers ----------
+  // Asks Cloudflare whether the owner's nameserver change is visible. When it is, every hostname waiting on it goes live.
+  async function checkZone(z, by = 'system') {
+    let remote;
+    try { remote = await getZone(z.zone_id); } catch (err) {
+      zonesDb.set(z.id, { checked_at: Date.now() });
+      if (err.missing) { // Cloudflare drops domains whose nameservers were never changed
+        zonesDb.set(z.id, { status: 'gone' });
+        db.prepare("UPDATE domains SET status = 'error', route_synced = 0, error = 'The nameservers were not changed in time, so the domain was released. Remove it and add it again.' WHERE zone_ref = ?").run(z.id);
+      }
+      return { active: false, error: err.message };
+    }
+    zonesDb.set(z.id, { checked_at: Date.now() });
+    if (remote.status !== 'active') return { active: false, error: null };
+    if (z.status !== 'active') {
+      zonesDb.set(z.id, { status: 'active', active_at: Date.now() });
+      audit.log({ username: by, action: 'domain_zone_active', target: z.name, result: 'success', detail: 'nameservers point here' });
+    }
+    for (const d of db.prepare("SELECT * FROM domains WHERE zone_ref = ? AND status IN ('nameservers', 'error')").all(z.id)) {
+      domainsDb.set(d.id, { verified_at: d.verified_at || Date.now(), approved_by: d.approved_by || 'nameservers' });
+      await goLive(d.id);
+    }
+    return { active: true, error: null };
+  }
+  async function goLive(id) {
+    try {
+      const r = await sync(domainsDb.get(id));
+      audit.log({ username: 'system', action: 'domain_live', target: domainsDb.get(id).hostname, result: 'success', detail: r.target });
+    } catch (err) {
+      domainsDb.set(id, { status: 'error', error: err.message });
+    }
+  }
+  const startZones = () => {
+    const zones = async () => { if (cfConfigured()) for (const z of zonesDb.pending()) await checkZone(z); };
+    // The certificate of a new domain takes some minutes; keep looking so the page turns green by itself. A loop of its
+    // own: a certificate check can wait 10 seconds for an answer and must not hold up domains that are ready.
+    const certs = () => {
+      const fresh = db.prepare("SELECT * FROM domains WHERE zone_ref IS NOT NULL AND status = 'active' AND COALESCE(ssl_status, '') != 'valid' AND verified_at > ?").all(Date.now() - NEW_CERT_MS);
+      return Promise.all(fresh.map(async (d) => {
+        const r = await checkCertificate(d.hostname);
+        domainsDb.set(d.id, { ssl_status: r.status, ssl_issuer: r.issuer, ssl_expires_at: r.expiresAt, ssl_checked_at: Date.now() });
+      }));
+    };
+    for (const job of [zones, certs]) {
+      const loop = () => Promise.resolve().then(job).catch((err) => console.error('Domain check:', err.message)).finally(() => setTimeout(loop, ZONE_EVERY_MS).unref());
+      setTimeout(loop, Math.min(ZONE_EVERY_MS, 15_000)).unref();
+    }
+  };
+
+  // ---------- Cloudflare connection (super admin) ----------
+  router.post('/cloudflare/connect', requireSuperAdmin, wrap(async (req, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const tunnelId = req.body?.tunnelId || null;
+    if (!/^[\w.-]{20,200}$/.test(token)) throw bad('Paste the whole Cloudflare API token');
+    if (cfInfo()?.source === 'env') throw conflict('Cloudflare is set in the .env file. Change it there.');
+    let r;
+    try { r = await cfConnect({ token, tunnelId, by: req.session.username }); } catch (err) {
+      audit.log({ ...who(req), action: 'cloudflare_connect', target: 'cloudflare', result: 'failure', detail: err.message });
+      throw bad(err.message);
+    }
+    if (!r.choose) audit.log({ ...who(req), action: 'cloudflare_connect', target: r.tunnel, result: 'success', detail: `${r.zones.length} zone(s)` });
+    res.json(r);
+  }));
+  router.delete('/cloudflare', requireSuperAdmin, (req, res) => {
+    if (cfInfo()?.source === 'env') throw conflict('Cloudflare is set in the .env file. Remove it there.');
+    cfDisconnect(req.session.username);
+    audit.log({ ...who(req), action: 'cloudflare_disconnect', target: 'cloudflare', result: 'success' });
+    res.json({ ok: true });
+  });
+
   // ---------- routes ----------
   router.get('/domains', (req, res) => {
     const admin = isAdmin(req.session);
@@ -135,7 +216,7 @@ export function createDomains({ containers, monitoring }) {
     res.set('Cache-Control', 'no-store');
     res.json({
       domains: list.map((d) => view(d, admin)),
-      cloudflare: { configured: cfConfigured(), tunnelTarget: cfConfigured() ? tunnelTarget() : null },
+      cloudflare: { configured: cfConfigured(), tunnelTarget: cfConfigured() ? tunnelTarget() : null, ...(admin ? cfInfo() : {}) },
       suffixes: settings.get('allowed_domain_suffixes'),
     });
   });
@@ -169,9 +250,20 @@ export function createDomains({ containers, monitoring }) {
     }
     const now = Date.now();
     const ownerId = forApp ? forApp.user_id : admin ? (db.prepare('SELECT user_id FROM user_containers WHERE container = ? LIMIT 1').get(container)?.user_id ?? req.session.id) : req.session.id;
-    // Customers prove control of a custom domain first; platform subdomains and admins skip it
-    const token = !admin && isCustom(hostname) ? crypto.randomBytes(12).toString('hex') : null;
     const onVps = /^vps-\d+$/.test(container);
+    // A customer's own domain (example.com): connected by nameservers when Cloudflare is set up
+    const zone = !onVps && isCustom(hostname) && cfConfigured() ? await zoneForCustomer({ hostname, userId: ownerId, resolver, admin }) : null;
+    if (zone) {
+      const names = b.www === true && hostname === zone.name && !db.prepare('SELECT 1 FROM domains WHERE hostname = ?').get(`www.${hostname}`) ? [hostname, `www.${hostname}`] : [hostname];
+      const ids = names.map((h) => Number(db.prepare(`INSERT INTO domains (hostname, user_id, container, app_id, port, status, requested_by, created_at, updated_at, zone_ref)
+        VALUES (?, ?, ?, ?, ?, 'nameservers', ?, ?, ?, ?)`).run(h, ownerId, container, appId, port, req.session.username, now, now, zone.id).lastInsertRowid));
+      audit.log({ ...who(req), action: 'domain_request', target: names.join(', '), result: 'success', detail: `${container}:${port}; nameservers of ${zone.name}` });
+      if (zone.status === 'active') await checkZone(zone, req.session.username);
+      const made = domainsDb.all().filter((x) => ids.includes(x.id)).map((x) => view(x, admin));
+      return res.status(201).json({ domain: made.find((x) => x.hostname === hostname), domains: made });
+    }
+    // Customers prove control of any other custom domain first; platform subdomains and admins skip it
+    const token = !admin && isCustom(hostname) ? crypto.randomBytes(12).toString('hex') : null;
     const id = Number(db.prepare(`INSERT INTO domains (hostname, user_id, container, app_id, port, status, requested_by, created_at, updated_at, verify_token)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(hostname, ownerId, container, appId, port, token ? 'unverified' : onVps ? 'dns' : 'pending', req.session.username, now, now, token).lastInsertRowid);
     audit.log({ ...who(req), action: 'domain_request', target: hostname, result: 'success', detail: `${container}:${port}` });
@@ -185,7 +277,7 @@ export function createDomains({ containers, monitoring }) {
       }
       d = domainsDb.get(id);
     }
-    res.status(201).json({ domain: view({ ...d, owner: req.session.username }, admin) });
+    return res.status(201).json({ domain: view({ ...d, owner: req.session.username }, admin) });
   }));
 
   router.post('/domains/:id/approve', requireAdmin, wrap(async (req, res) => {
@@ -207,6 +299,20 @@ export function createDomains({ containers, monitoring }) {
   // Check the DNS records the owner was asked to add. TXT for ownership; for a VPS app also the A record.
   router.post('/domains/:id/verify', wrap(async (req, res) => {
     const d = mine(req);
+    const z = zonesDb.get(d.zone_ref);
+    if (z) {
+      if (z.status !== 'active') await askActivation(z.zone_id);
+      const r = await checkZone(z, req.session.username);
+      const now = (await resolver.resolveNs(z.name).catch(() => [])).map((n) => n.toLowerCase());
+      const want = JSON.parse(z.name_servers).map((n) => n.toLowerCase());
+      const right = want.length > 0 && want.every((n) => now.includes(n));
+      const fresh = domainsDb.all().find((x) => x.id === d.id);
+      return res.json({ verified: r.active, nameServersNow: now, domain: view(fresh, isAdmin(req.session)),
+        message: r.active ? (fresh.status === 'active' ? `${d.hostname} is live. The HTTPS certificate can take up to 15 minutes.` : fresh.error || 'Nameservers are right.')
+          : r.error ? `Cloudflare did not answer properly: ${r.error}`
+            : right ? 'The nameservers are right. Cloudflare confirms them soon; the site then goes live by itself.'
+              : `Not changed yet. ${z.name} still uses ${now.length ? now.join(', ') : 'no visible nameservers'}. This can take from minutes up to 24 hours after you save it at your registrar.` });
+    }
     const txt = d.verify_token ? (await resolver.resolveTxt(`_sampanna-verify.${d.hostname}`).catch(() => [])).map((r) => r.join('')) : [];
     const ok = !d.verify_token || d.verified_at || txt.includes(`sampanna-verify=${d.verify_token}`);
     const fields = {};
@@ -222,7 +328,7 @@ export function createDomains({ containers, monitoring }) {
     if (Object.keys(fields).length) domainsDb.set(d.id, fields);
     audit.log({ ...who(req), action: 'domain_verify', target: d.hostname, result: ok ? 'success' : 'failure', detail: ok ? (vps ? `A record ${pointsHere ? 'ok' : 'not yet pointing at the VPS'}` : 'TXT ok') : `TXT not found (${txt.length} TXT record(s))` });
     const fresh = domainsDb.all().find((x) => x.id === d.id);
-    res.json({ verified: !!ok, pointsHere, domain: view(fresh, isAdmin(req.session)),
+    return res.json({ verified: !!ok, pointsHere, domain: view(fresh, isAdmin(req.session)),
       message: ok ? (vps ? (pointsHere ? 'Verified and pointing at your VPS.' : 'Verified. Now add the A record (DNS changes can take a few minutes).') : 'Verified. An administrator connects it next.') : 'The TXT record was not found yet. DNS changes can take a few minutes.' });
   }));
 
@@ -256,6 +362,13 @@ export function createDomains({ containers, monitoring }) {
       await removeRoute(d.hostname.toLowerCase(), d.dns_record_id);
     }
     db.prepare('DELETE FROM domains WHERE id = ?').run(d.id);
+    // A zone nobody switched to is removed again. An active one stays: the domain's DNS (and e-mail) runs on it.
+    const z = zonesDb.get(d.zone_ref);
+    if (z && z.status !== 'active' && !db.prepare('SELECT 1 FROM domains WHERE zone_ref = ?').get(z.id)) {
+      const remote = await getZone(z.zone_id).catch((err) => (err.missing ? 'missing' : null));
+      if (remote?.status === 'active') zonesDb.set(z.id, { status: 'active', active_at: Date.now() });
+      else if (remote === 'missing' || (remote && await deleteZone(z.zone_id).then(() => true, () => false))) zonesDb.remove(z.id);
+    }
     monitoring.clear('ssl', `domain:${d.hostname}`);
     audit.log({ ...who(req), action: 'domain_remove', target: d.hostname, result: 'success', detail: d.route_synced ? 'tunnel route + DNS removed' : null });
     res.json({ ok: true, manual: d.status === 'manual' });
@@ -355,7 +468,7 @@ export function createDomains({ containers, monitoring }) {
       return d;
     }
     for (const d of have) {
-      if (['active', 'manual', 'error'].includes(d.status) && (!d.verify_token || d.verified_at)) {
+      if (['active', 'manual', 'error'].includes(d.status) && (!d.verify_token || d.verified_at) && (!d.zone_ref || zonesDb.get(d.zone_ref)?.status === 'active')) {
         try { await sync(d); } catch (err) { domainsDb.set(d.id, { status: 'error', error: err.message }); }
       }
       report(domainsDb.get(d.id));
@@ -365,5 +478,5 @@ export function createDomains({ containers, monitoring }) {
 
   const start = () => { const loop = () => sweep().catch(() => {}).finally(() => setTimeout(loop, 15 * 60_000).unref()); setTimeout(loop, 30_000).unref(); };
 
-  return { router, start, autoForApp, publishApp };
+  return { router, start, startZones, autoForApp, publishApp };
 }

@@ -60,7 +60,8 @@ export const DUMP = {
   postgres: { ext: 'sql', script: 'exec pg_dumpall -U "${POSTGRES_USER:-postgres}"' },
   mysql: { ext: 'sql', script: 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysqldump -uroot --all-databases --single-transaction --routines --events' },
   mongo: { ext: 'archive', script: 'exec mongodump --archive --authenticationDatabase admin -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD"' },
-  redis: { ext: 'rdb', script: 'export REDISCLI_AUTH="$REDIS_PASSWORD"; exec redis-cli --rdb /dev/stdout' },
+  // Through a file: redis-cli 8 syncs its output at the end and fails when that is a pipe
+  redis: { ext: 'rdb', script: 'export REDISCLI_AUTH="$REDIS_PASSWORD"; F=$(mktemp) || exit 1; trap "rm -f $F" EXIT; redis-cli --rdb "$F" >&2 && cat "$F"' },
 };
 export const RESTORE = {
   postgres: 'exec psql -q -U "${POSTGRES_USER:-postgres}" -d postgres',
@@ -475,5 +476,21 @@ export function createDatabases({ billing = null } = {}) {
     await dockerRequest('POST', `/containers/${r.container}/stop`, { query: { t: 30 }, timeout: 90_000 }).catch((err) => { if (err.status !== 304 && err.status !== 404) throw err; });
   }
 
-  return { router, stopByName };
+  // After a reboot Docker can start before LXD has made its bridge. A database published on the bridge address then
+  // fails with "cannot assign requested address", and Docker never tries again. Start exactly those once the address
+  // exists. Databases stopped by a person or by billing have no such error and are left alone.
+  async function heal() {
+    const live = await liveContainers();
+    for (const r of rows().filter((x) => x.target !== 'vps' && x.status === 'ready' && live[x.name]?.State === 'exited')) {
+      const info = await dockerRequest('GET', `/containers/${r.container}/json`).catch(() => null);
+      if (!/cannot assign requested address/i.test(info?.State?.Error || '')) continue;
+      try {
+        await locks.with(`db:${r.name}`, `start ${r.name}`, () => dockerRequest('POST', `/containers/${r.container}/start`, { timeout: 90_000 }));
+        audit.log({ username: 'system', action: 'database_start', target: r.name, result: 'success', detail: 'its network address was missing when Docker started' });
+      } catch { /* address still missing: next round */ }
+    }
+  }
+  const startHeal = () => { const loop = () => heal().catch(() => {}).finally(() => setTimeout(loop, 60_000).unref()); setTimeout(loop, 5_000).unref(); };
+
+  return { router, stopByName, startHeal };
 }

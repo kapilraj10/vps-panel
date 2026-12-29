@@ -651,6 +651,26 @@ const MIGRATIONS = [
     name: 'apps: host port forwarded to the app (LXD proxy device port<N>)',
     sql: 'ALTER TABLE apps ADD COLUMN forwarded_port INTEGER;',
   },
+  {
+    version: 12,
+    name: 'customer domains connected by nameservers (Cloudflare zones made by the panel)',
+    sql: `
+      CREATE TABLE domain_zones (
+        id           INTEGER PRIMARY KEY,
+        name         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        zone_id      TEXT NOT NULL,
+        user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        name_servers TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'pending',
+        imported     INTEGER NOT NULL DEFAULT 0,
+        error        TEXT,
+        checked_at   INTEGER,
+        active_at    INTEGER,
+        created_at   INTEGER NOT NULL
+      );
+      ALTER TABLE domains ADD COLUMN zone_ref INTEGER REFERENCES domain_zones(id) ON DELETE SET NULL;
+    `,
+  },
 ];
 
 function migrate() {
@@ -799,6 +819,7 @@ export const backupJobs = {
   get: (id) => db.prepare('SELECT * FROM backup_jobs WHERE id = ?').get(id),
   recent: (limit, before) => db.prepare(`
     SELECT * FROM backup_jobs WHERE (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?`).all(before ?? null, before ?? null, limit),
+  lastGoodAt: () => db.prepare("SELECT MAX(finished_at) AS t FROM backup_jobs WHERE status = 'success'").get().t || null,
   setAudited: (id, status) => db.prepare('UPDATE backup_jobs SET audited = ? WHERE id = ?').run(status, id),
   setVerify: (id, result) => db.prepare('UPDATE backup_jobs SET verified_at = ?, verify_result = ? WHERE id = ?')
     .run(Date.now(), JSON.stringify(result), id),

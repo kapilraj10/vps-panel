@@ -465,7 +465,7 @@ app.get('/api/overview', (req, res) => {
       active: db.prepare('SELECT COUNT(DISTINCT user_id) AS n FROM sessions WHERE last_seen_at > ? AND expires_at > ?').get(activeSince, Date.now()).n,
       suspended: db.prepare("SELECT COUNT(*) AS n FROM users WHERE status = 'suspended'").get().n,
     },
-    backup: { lastJob: lastJob && { id: lastJob.id, status: lastJob.status, finishedAt: lastJob.finished_at, size: lastJob.size, error: lastJob.error }, disk: backupDisk },
+    backup: { lastGoodAt: backupJobs.lastGoodAt(), lastJob: lastJob && { id: lastJob.id, status: lastJob.status, finishedAt: lastJob.finished_at, size: lastJob.size, error: lastJob.error }, disk: backupDisk },
     alerts: monitoring.openAlerts(),
     pendingDomains: db.prepare("SELECT COUNT(*) AS n FROM domains WHERE status = 'pending'").get().n,
     lxdError: containers.error(),
@@ -623,6 +623,9 @@ const STAGING = process.env.STAGING_MODE === '1';
 // does it too: otherwise its Backups page never sees runs finish and stays on "Starting…".
 backups.start();
 containers.start();
+// Both only touch things this panel made itself (its own customer zones, its own database containers)
+domains.startZones();
+databasesMod.startHeal();
 if (!STAGING) {
   monitoring.start();
   domains.start();

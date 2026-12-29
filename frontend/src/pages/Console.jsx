@@ -4,9 +4,9 @@ import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { ago, dateTime, Dialog } from '../lib.jsx';
+import { api, ago, dateTime, Dialog } from '../lib.jsx';
 import { useLive } from '../live.js';
-import { PageHeader, Card, Badge, Empty, Icon, Note, href, useApi } from '../ui.jsx';
+import { PageHeader, Card, Badge, Empty, Icon, Note, href, useApi, useAction } from '../ui.jsx';
 import { useNodes, NodeStatus } from './Fleet.jsx';
 
 function Term({ tab, active, onState }) {
@@ -108,24 +108,38 @@ let seq = 0;
 export default function ConsolePage() {
   const { me } = useLive();
   const { nodes } = useNodes();
+  const run = useAction();
+  const [fixing, setFixing] = useState(false);
+  const main = nodes.find((n) => n.is_primary);
   const [tabs, setTabs] = useState([]);
   const [active, setActive] = useState(null);
   const [pick, setPick] = useState('');
   const [full, setFull] = useState(false);
   const usable = nodes.filter((n) => n.ssh_host_key);
-  const add = (nodeId) => {
-    const n = nodes.find((x) => String(x.id) === String(nodeId));
-    if (!n) return;
+  const add = (nodeId, name = nodes.find((x) => String(x.id) === String(nodeId))?.name) => {
+    if (!name) return;
     seq += 1;
-    const t = { key: `t${seq}`, nodeId: n.id, name: n.name, state: 'connecting', msg: '' };
+    const t = { key: `t${seq}`, nodeId: Number(nodeId), name, state: 'connecting', msg: '' };
     setTabs((x) => [...x, t]);
     setActive(t.key);
   };
-  // #/console?node=3 opens that server directly
+  // Main server: puts the panel's key back in authorized_keys (a deploy or a person may have replaced that file),
+  // checks the connection and opens the terminal
+  async function repairMain() {
+    setFixing(true);
+    const r = await run(async () => {
+      const x = await api('/api/fleet/master/setup', { method: 'POST', body: main ? { location: main.location || '' } : {} });
+      if (!x.ssh.ok) throw new Error(x.ssh.error);
+      return x;
+    }, 'The main server terminal is ready');
+    setFixing(false);
+    if (r) { setTabs((x) => x.filter((t) => t.state !== 'error' || t.nodeId !== r.node.id)); add(r.node.id, r.node.name); }
+  }
+  // #/console?node=3 opens that server directly, node=main the server the panel runs on
   useEffect(() => {
     const check = () => {
-      const m = window.location.hash.match(/[?&]node=(\d+)/);
-      if (m && nodes.length) { add(m[1]); window.history.replaceState(null, '', '#/console'); }
+      const m = window.location.hash.match(/[?&]node=(\d+|main)/);
+      if (m && nodes.length) { const id = m[1] === 'main' ? main?.id : m[1]; if (id) add(id); window.history.replaceState(null, '', '#/console'); }
     };
     check();
     window.addEventListener('hashchange', check);
@@ -149,7 +163,7 @@ export default function ConsolePage() {
   const tone = { live: 'good', connecting: 'warn', reconnecting: 'warn', closed: 'neutral', error: 'bad' };
   return (
     <>
-      <PageHeader title="SSH Console" sub="Interactive shells on your VPS servers, through the panel's SSH key"
+      <PageHeader title="Server terminal" sub="A terminal on the main server or any connected VPS, in the browser"
         actions={<form className="inline-form" style={{ margin: 0 }} onSubmit={(e) => { e.preventDefault(); add(pick); }}>
           <select value={pick} onChange={(e) => setPick(e.target.value)} required>
             <option value="">Select server…</option>
@@ -158,7 +172,13 @@ export default function ConsolePage() {
           <button type="submit" className="btn btn--primary"><Icon name="plus" /> Open</button>
         </form>} />
       {nodes.length > usable.length && <Note>Servers appear here after a successful “Test SSH” on their SSH tab (that checks the key and pins the host key). {nodes.filter((n) => !n.ssh_host_key).map((n) => <a key={n.id} href={href(`fleet/${n.id}/ssh`)} className="mr8">{n.name}</a>)}</Note>}
-      {!tabs.length ? <Empty icon="terminal" title="No console open">Pick a server above. You can open several consoles side by side in tabs.</Empty> : (
+      {tabs.some((t) => t.state === 'error' && t.nodeId === main?.id) && (
+        <Note tone="warn">The main server did not accept the panel's key. Repair adds the key again for this server's own user and opens the terminal.
+          <button type="button" className="btn btn--small btn--primary" disabled={fixing} onClick={repairMain}>{fixing ? 'Repairing…' : 'Repair and open'}</button></Note>
+      )}
+      {!tabs.length ? <Empty icon="terminal" title="No terminal open"
+        action={<button type="button" className="btn btn--primary" disabled={fixing} onClick={() => (main?.ssh_host_key ? add(main.id) : repairMain())}><Icon name="terminal" /> {fixing ? 'Setting up…' : 'Open main server terminal'}</button>}>
+        Or pick another server above. You can open several terminals in tabs.</Empty> : (
         <div className={`console ${full ? 'console--full' : ''}`}>
           <div className="console__tabs" role="tablist">
             {tabs.map((t) => (

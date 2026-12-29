@@ -66,7 +66,8 @@ const DEFAULTS = {
 // Fixed scripts run inside the database container (`docker exec <id> sh -c <script>`). Credentials come
 // from the container's own environment; nothing from the panel is ever put into these strings.
 const DUMPS = {
-  redis: { ext: 'rdb', script: 'export REDISCLI_AUTH="${REDIS_PASSWORD:-}"; exec redis-cli --rdb /dev/stdout' },
+  // Through a file: redis-cli 8 syncs its output at the end and fails when that is a pipe
+  redis: { ext: 'rdb', script: 'export REDISCLI_AUTH="${REDIS_PASSWORD:-}"; F=$(mktemp) || exit 1; trap "rm -f $F" EXIT; redis-cli --rdb "$F" >&2 && cat "$F"' },
   postgres: { ext: 'sql', script: 'exec pg_dumpall -U "${POSTGRES_USER:-postgres}"' },
   mysql: {
     ext: 'sql',
@@ -80,6 +81,16 @@ const DUMPS = {
       + '-u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD"; else exec mongodump --archive; fi',
   },
 };
+
+// Process names of a real database server. A container can use a database image only for its client tools (a
+// "pg_dump every night" sidecar): it has no server inside, so there is nothing to dump there.
+const DB_SERVERS = {
+  postgres: ['postgres', 'postmaster'],
+  mysql: ['mysqld', 'mariadbd'],
+  mongo: ['mongod', 'mongos'],
+  redis: ['redis-server', 'valkey-server', 'redis-stack-server'],
+};
+const LIST_PROCS = 'cat /proc/[0-9]*/comm 2>/dev/null; echo @@end';
 
 const USAGE = `Usage: panel-backup <command>
   run [--dry-run] [--targets=a,b]     back up now (normally started by panel-backup.service)
@@ -272,6 +283,14 @@ function dbKind(image) {
   if (/^mongo(db)?(-|$)/.test(base)) return 'mongo';
   if (/^(redis|valkey|redis-stack-server)$/.test(base)) return 'redis'; // not redis-commander, redisinsight, ...
   return null;
+}
+
+// false only when the process list was read completely and has no server of that kind. Anything unclear counts as a
+// server, so a real database is never skipped silently: its dump then fails with a warning instead.
+function runsDbServer(kind, procs) {
+  const names = String(procs).split('\n').map((l) => l.trim()).filter(Boolean);
+  if (names.length < 2 || names.at(-1) !== '@@end') return true;
+  return names.some((n) => DB_SERVERS[kind].includes(n));
 }
 
 function rsyncArgs(config, { linkDest = null, dryRun = false } = {}) {
@@ -570,14 +589,20 @@ function linkDestFor(prev) {
 }
 
 // `docker ps --format '{{json .}}'` output -> database containers we know how to dump
-function parseDockerPs(raw) {
+// `docker ps` shows a bare image ID once the tag moved to a newer image (after a pull); `imageOf(id)` then looks up the
+// name the container was created with, otherwise such a database would never be dumped.
+function parseDockerPs(raw, imageOf = null) {
   const dbs = [];
   for (const line of String(raw).split('\n')) {
     if (!line.trim()) continue;
     let c;
     try { c = JSON.parse(line); } catch { continue; }
+    if (!/^[0-9a-f]{12,64}$/.test(c.ID)) continue;
+    if (imageOf && /^(sha256:)?[0-9a-f]{12,64}$/.test(c.Image)) {
+      try { c.Image = imageOf(c.ID).trim() || c.Image; } catch { /* keep the ID */ }
+    }
     const kind = dbKind(c.Image);
-    if (!kind || !/^[0-9a-f]{12,64}$/.test(c.ID)) continue;
+    if (!kind) continue;
     const first = String(c.Names || '').split(',')[0];
     dbs.push({ id: c.ID, name: DOCKER_NAME_RE.test(first) ? first : c.ID.slice(0, 12), kind, image: c.Image });
   }
@@ -598,7 +623,7 @@ function detectDatabases(ctx) {
     }
     throw err;
   }
-  return parseDockerPs(raw);
+  return parseDockerPs(raw, (id) => capture('docker', ['inspect', '-f', '{{.Config.Image}}', id]));
 }
 
 // Databases users create from a server's Databases page run in Docker INSIDE that LXD container. The container
@@ -612,7 +637,8 @@ function detectContainerDatabases(ctx) {
     try {
       const st = JSON.parse(capture('lxc', ['query', `/1.0/instances/${ct}/state`]));
       if (st.status !== 'Running') continue;
-      for (const db of parseDockerPs(capture('lxc', ['exec', ct, '-T', '--', 'sh', '-c', INNER_PS]))) out.push({ ...db, lxd: ct });
+      const imageOf = (id) => capture('lxc', ['exec', ct, '-T', '--', 'docker', 'inspect', '-f', '{{.Config.Image}}', id]);
+      for (const db of parseDockerPs(capture('lxc', ['exec', ct, '-T', '--', 'sh', '-c', INNER_PS]), imageOf)) out.push({ ...db, lxd: ct });
     } catch (err) {
       ctx.log(`  could not look for databases inside ${ct}: ${err.message}`);
     }
@@ -720,6 +746,12 @@ async function backupDatabases(ctx) {
       fs.mkdirSync(partial, { recursive: true });
       ctx.partials.push(partial);
     }
+    let procs = '';
+    try { procs = capture(cmd, [...args.slice(0, -1), LIST_PROCS]); } catch { /* unclear: try the dump */ }
+    if (!runsDbServer(db.kind, procs)) {
+      ctx.log(`Skipping ${where} (${db.image}): it only uses the ${db.kind} image, no database server runs in it`);
+      continue;
+    }
     ctx.progress(i / dbs.length, `Dumping ${db.kind} in ${where}`);
     ctx.log(`Dumping ${db.kind} database container ${where} (${db.image})`);
     try {
@@ -731,15 +763,14 @@ async function backupDatabases(ctx) {
       ctx.size += r.size;
       ctx.log(`  ${file}: ${fmtBytes(r.size)} (${fmtBytes(r.raw)} before gzip)`);
     } catch (err) {
-      // A host database failing fails the backup (as before). One inside a user's server is reported and skipped,
-      // so a broken user container never stops everyone else's backup.
-      if (!db.lxd) throw err;
+      // Reported and skipped: one broken database must never stop the backup of everything else
+      if (stopping) throw err;
       fs.rmSync(path.join(partial, file), { force: true });
       failed.push(`${where}: ${err.message.slice(0, 200)}`);
       ctx.log(`  WARNING: dump of ${where} failed: ${err.message}`);
     }
   }
-  if (failed.length) ctx.warnings.push(`Some databases inside servers were not dumped: ${failed.join('; ')}`);
+  if (failed.length) ctx.warnings.push(`Some databases were not dumped: ${failed.join('; ')}`);
   if (!ctx.dryRun && fs.existsSync(partial)) ctx.renames.push([partial, final]);
 }
 
@@ -1361,7 +1392,7 @@ async function main(argv) {
 }
 
 module.exports = {
-  normalizeConfig, keepNewerKeys, planRetention, splitSafePath, makeId, isoWeek, dbKind, parseDockerPs, dumpFileName, rsyncArgs, pickTargets, checkHostPath, onCalendar,
+  normalizeConfig, keepNewerKeys, planRetention, splitSafePath, makeId, isoWeek, dbKind, runsDbServer, parseDockerPs, dumpFileName, rsyncArgs, pickTargets, checkHostPath, onCalendar,
   DEFAULTS, ID_RE, CT_RE, NEW_CT_RE, DB_FILE_RE,
 };
 
